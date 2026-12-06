@@ -77,6 +77,27 @@ return {
 			end,
 		})
 
+		-- Neovim 0.12 bug: when a file shrinks on disk and is reloaded (e.g. emptied by git or another
+		-- tool), the server can still answer with code lenses (terraform-ls "N references", gopls) for
+		-- the old, longer file. Drawing them reads a line past the end of the buffer and fails with
+		-- `Decoration provider "win" (ns=nvim.lsp.codelens) ... pos.lua: Index out of bounds`.
+		-- Fixed upstream (stale lenses are skipped); until then, convert positions past the end of the
+		-- buffer without reading the missing line. Other positions are converted as before.
+		if vim.version.lt(vim.version(), { 0, 13, 0 }) then
+			local pos_lsp = vim.pos.lsp
+			vim.pos.lsp = function(buf, pos, encoding)
+				local b = buf == 0 and vim.api.nvim_get_current_buf() or buf
+				if
+					pos.character > 0
+					and vim.api.nvim_buf_is_loaded(b)
+					and pos.line >= vim.api.nvim_buf_line_count(b)
+				then
+					pos = { line = pos.line, character = 0 }
+				end
+				return pos_lsp(buf, pos, encoding)
+			end
+		end
+
 		vim.diagnostic.config({
 			update_in_insert = true, -- keeps diagnostics updated in insert mode
 			severity_sort = true, -- errors win over warnings in the sign column and the message list
