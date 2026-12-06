@@ -16,6 +16,52 @@ return {
 			svelte = { "eslint_d" },
 			python = { "pylint" },
 			proto = { "protolint" },
+			terraform = { "terraform_validate" },
+		}
+
+		-- terraform-ls misses some errors, e.g. `var.missing[0]` (an index on an undeclared variable);
+		-- `terraform validate` catches them. It checks the saved files of the whole folder and needs
+		-- `terraform init` first (before that it only reports "Missing required provider", which is dropped
+		-- here). Only errors located in the current file are kept, so other files' errors don't pile up on line 1.
+		local severities = {
+			error = vim.diagnostic.severity.ERROR,
+			warning = vim.diagnostic.severity.WARN,
+			notice = vim.diagnostic.severity.INFO,
+		}
+		lint.linters.terraform_validate = {
+			cmd = "terraform",
+			args = {
+				function()
+					return "-chdir=" .. vim.fn.expand("%:p:h")
+				end,
+				"validate",
+				"-json",
+				"-no-color",
+			},
+			append_fname = false,
+			stdin = false,
+			stream = "stdout",
+			ignore_exitcode = true,
+			parser = function(output, bufnr)
+				local ok, decoded = pcall(vim.json.decode, output)
+				local file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":t")
+				local diagnostics = {}
+				for _, d in ipairs(ok and decoded.diagnostics or {}) do
+					local r = d.range
+					if r and r.filename == file then
+						table.insert(diagnostics, {
+							lnum = r.start.line - 1,
+							col = r.start.column - 1,
+							end_lnum = r["end"].line - 1,
+							end_col = r["end"].column - 1,
+							severity = severities[d.severity],
+							source = "terraform validate",
+							message = d.detail and d.detail ~= "" and (d.summary .. ": " .. d.detail) or d.summary,
+						})
+					end
+				end
+				return diagnostics
+			end,
 		}
 
 		-- eslint_d uses the project's own eslint when installed, otherwise its bundled one (eslint 10,
