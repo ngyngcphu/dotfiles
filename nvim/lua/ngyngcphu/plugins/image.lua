@@ -102,6 +102,61 @@ return {
       return write_graphics_at(config, x, y)
     end
 
+    -- Scrolling lag in files with many images: every scroll step queued a re-render of all images in
+    -- the window, up to three times (scroll event, redraw, markdown integration), each on the very
+    -- next tick. A trackpad sends scroll steps faster than that work finishes, so input piled up and
+    -- the view trailed behind (measured: ~1300 scroll steps -> ~23000 image renders, ~10 s of work).
+    -- Run the queued renders at most every 40 ms instead, each one once (latest request wins).
+    local scheduler = require("image/utils/render_scheduler")
+    local queued, order, timer = {}, {}, nil
+    scheduler.schedule = function(key, callback)
+      if not queued[key] then order[#order + 1] = key end
+      queued[key] = callback
+      if timer then return end
+      timer = vim.defer_fn(function()
+        timer = nil
+        local jobs, keys = queued, order
+        queued, order = {}, {}
+        for _, k in ipairs(keys) do
+          if jobs[k] then jobs[k]() end
+        end
+      end, 40)
+    end
+    scheduler.clear = function()
+      queued, order = {}, {}
+    end
+    -- and skip images that are not drawn and are out of view: the renderer would bail out on them
+    -- anyway ("below viewport" / "above topline"), but only after costly window and fold checks.
+    -- Drawn images still go through it, so they are cleared when they scroll out.
+    local renderer = require("image/renderer")
+    local render = renderer.render
+    renderer.render = function(image)
+      local win = image.window
+      if image.inline and not image.is_rendered and win and image.geometry and image.geometry.y
+        and vim.api.nvim_win_is_valid(win)
+      then
+        local line = image.geometry.y + 1
+        if line > vim.fn.line("w$", win) or line < vim.fn.line("w0", win) - 1 then return false end
+      end
+      return render(image)
+    end
+    -- and keep what image.nvim asks tmux on every render or clear (each a `tmux` call of ~10 ms): the
+    -- pane position, and the active pane's tty (asked on every image that scrolls out). They only
+    -- change when the pane is resized or focus moves, which Neovim is told about.
+    local tmux = require("image/utils").tmux
+    local cached = {}
+    for _, name in ipairs({ "get_pane_position", "get_pane_tty" }) do
+      local original = tmux[name]
+      tmux[name] = function()
+        if cached[name] == nil then cached[name] = original() end
+        return cached[name]
+      end
+    end
+    vim.api.nvim_create_autocmd({ "VimResized", "FocusGained", "FocusLost" }, {
+      group = vim.api.nvim_create_augroup("UserImageTmuxCache", { clear = true }),
+      callback = function() cached = {} end,
+    })
+
     -- Garbled screen / scrolling looks frozen: since Neovim 0.10 the screen is drawn by a separate
     -- UI process, but image.nvim writes its escape codes straight to the terminal from the editor
     -- process. When both write at once (e.g. while scrolling past many images), their escape codes get
@@ -113,7 +168,15 @@ return {
         if not name then break end
         if name == "stdout" then
           debug.setupvalue(kitty.write, i, {
-            write = function(_, data) vim.api.nvim_ui_send(data) end,
+            write = function(_, data)
+              -- image.nvim saves/restores the cursor around each image with CSI s / CSI u. tmux keeps
+              -- iTerm2's left/right margin mode on (for side-by-side panes), and in that mode CSI s
+              -- means "set margins", so the cursor was never saved: iTerm2's cursor ended up
+              -- somewhere else than tmux thinks and the screen broke into repeated lines. ESC 7 /
+              -- ESC 8 always save/restore the cursor. (Inside tmux passthrough, ESC is doubled.)
+              data = data:gsub("\27(\27?)%[s", "\27%17"):gsub("\27(\27?)%[u", "\27%18")
+              vim.api.nvim_ui_send(data)
+            end,
           })
           break
         end
