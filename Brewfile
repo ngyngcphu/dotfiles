@@ -65,6 +65,7 @@ go "honnef.co/go/tools/cmd/staticcheck"
 
 # Images and PDFs inside Neovim
 brew "imagemagick" # image.nvim
+brew "pngpaste" # paste clipboard images in nvim (img-clip.nvim, `i` in nvim-tree)
 brew "ghostscript" # pdfreader.nvim
 brew "poppler"     # pdfreader.nvim
 
